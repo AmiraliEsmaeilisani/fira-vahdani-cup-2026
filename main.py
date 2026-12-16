@@ -1,410 +1,506 @@
+"""EVE - FIRA Cup Race / AVIS Engine - SAFE-BUT-FAST PRESET
+Obstacle-free race controller with multi-row yellow-line & lane-geometry
+perception, connected-component filtering, translate()-based steering mapping,
+smooth curvature-aware speed/throttle scheduling, non-deadlocking LOST recovery,
+and comprehensive OpenCV debug view.
+
+AVIS Engine API notes:
+- car.getData() updates simulator state.
+- car.getImage() returns an OpenCV-compatible image (typically BGR).
+- car.getSpeed() returns measured speed in km/h.
+- car.setSpeed() accepts throttle in [-100, 100] (NOT target km/h).
+- car.setSteering() accepts steering command in [-100, 100].
+- Checkpoints/laps are tracked by the simulator as the car stays on course.
+"""
 
 import math
+import sys
 import time
-
 import cv2
 import numpy as np
-import avisengine
 
 try:
-    import config
+    import avisengine
 except ImportError:
-    config = None
+    print("ERROR: avisengine.py is not available in Python path")
+    sys.exit(1)
 
 
-# ---------------------------- Simulator setup ---------------------------- #
+# ===========================================================================
+# Tunable Configuration Parameters - SAFE-BUT-FAST PRESET
+# ===========================================================================
+SERVER = "127.0.0.1"
+PORT = 25001
 
-SIMULATOR_IP = getattr(config, "SIMULATOR_IP", "127.0.0.1")
-SIMULATOR_PORT = getattr(config, "SIMULATOR_PORT", 25001)
+IMAGE_WIDTH = 512
+LOOP_SLEEP = 0.015
+DEBUG = True
+PRINT_EVERY_N_FRAMES = 15
 
-SENSOR_ANGLE_DEG = 30
+# Throttle commands sent to car.setSpeed() in [-100, 100].
+THROTTLE_STRAIGHT_MAX = 100.0
+THROTTLE_CURVE = 72.0
+THROTTLE_TIGHT_CURVE = 50.0
+THROTTLE_LOST_CRAWL = 30.0
+THROTTLE_RAMP_UP_PER_SEC = 140.0
+THROTTLE_RAMP_DOWN_PER_SEC = 220.0    # faster braking before curves
 
-# setSpeed() is a throttle/control command (-100..100), NOT a km/h target.
-BASE_THROTTLE = 25
-MIN_THROTTLE = 13
-MAX_THROTTLE = 32
+# Reference speeds (km/h). Aggressive but curve-aware.
+TARGET_SPEED_STRAIGHT_KMH = 60.0
+TARGET_SPEED_CURVE_KMH = 36.0
+TARGET_SPEED_TIGHT_KMH = 25.0
+TARGET_SPEED_LOST_KMH = 10
 
-# Camera perception. The defaults target bright/white track boundaries.
-ROI_TOP_RATIO = 0.43
-CANNY_LOW = 55
-CANNY_HIGH = 150
-HOUGH_THRESHOLD = 28
-MIN_LINE_LENGTH = 22
-MAX_LINE_GAP = 35
+# Steering limits, symmetry, and rate limiting.
+MAX_STEER = 50.0
+STEER_SIGN = 1.0
+MAX_ERROR_PX_FOR_TRANSLATE = 95.0
+CENTER_DEADBAND_PX = 5.0
+MAX_STEER_DELTA_PER_SEC = 150.0
 
-# Approximate apparent track width, used when only one boundary is visible.
-# Tune this after looking at the camera overlay.
-TRACK_WIDTH_RATIO = 0.48
+# Yellow HSV thresholds (unchanged from proven baseline).
+YELLOW_HSV_LOW = np.array([18, 100, 100], dtype=np.uint8)
+YELLOW_HSV_HIGH = np.array([38, 255, 255], dtype=np.uint8)
 
-# Lookahead point in the image. Larger values generally make steering smoother.
-LOOKAHEAD_Y_RATIO = 0.66
-BOTTOM_Y_RATIO = 0.91
+# Polygon ROI ratios (x_ratio, y_ratio) focused on visible road surface.
+ROI_POLYGON_RATIOS = (
+    (0.20, 0.75),
+    (0.20, 0.55),
+    (0.80, 0.55),
+    (0.80, 0.75),
+)
 
-# Steering calibration: image-space target error -> simulator steering.
-MAX_STEERING = 65
-STEERING_GAIN = 1.25
-STEERING_SMOOTHING = 0.62  # fraction of previous command retained
+# Multi-row horizontal scan heights (from far lookahead to near road).
+# Added 0.46 for earlier curve detection at high speed.
+SCAN_RATIOS = (0.46, 0.52, 0.58, 0.64, 0.70, 0.76, 0.82, 0.88, 0.92)
+SCAN_BAND_HALF_H = 2
+MIN_RUN_WIDTH_PX = 3
+MAX_RUN_WIDTH_PX = 75
 
-# Speed supervision. These are throttle reductions, not speed units.
-CURVE_SLOWDOWN = 15
-SENSOR_CAUTION_CM = 95
-SENSOR_BRAKE_CM = 48
-SENSOR_STOP_CM = 27
+# Connected component geometry filters.
+MIN_COMPONENT_AREA = 12
+MAX_COMPONENT_AREA = 6500
+MAX_COMPONENT_WIDTH_RATIO = 0.40
+MAX_ASPECT_RATIO_W_OVER_H = 8.5
 
-LOST_LINE_LIMIT = 9
-LOOP_DELAY = 0.005
-SHOW_DEBUG = True
+# Lane geometry estimation.
+YELLOW_TO_LANE_CENTER_OFFSET_PX = 44.0
+LOOKAHEAD_CURVATURE_GAIN = 0.65     # increased lookahead for curve anticipation
+
+# Curvature thresholds (|far_x - near_x| in pixels at IMAGE_WIDTH=320).
+# CURVATURE_DEADBAND: small noise doesn't slow the car.
+CURVATURE_DEADBAND_PX = 3.0
+CURVE_THRESHOLD_PX = 10.0
+TIGHT_CURVE_THRESHOLD_PX = 24.0
+
+# Short-term memory, prev_line_x reset, and non-deadlocking LOST recovery.
+LOST_HOLD_MAX_FRAMES = 15
+LOST_RESET_PREV_X_FRAMES = 5
+LOST_PAUSE_FRAMES = 14
+LOST_RECOVERY_CYCLE_FRAMES = 70
+LOST_SEARCH_MAX_STEER = 14.0
+MAX_FRAME_JUMP_PX = 110.0           # increased to tolerate high-speed displacement
 
 
-def clamp(value, low, high):
-    return max(low, min(high, value))
+def translate(value, in_min, in_max, out_min, out_max):
+    """Linearly map a value from [in_min, in_max] to [out_min, out_max] safely."""
+    in_span = float(in_max) - float(in_min)
+    if abs(in_span) < 1e-9:
+        return float(0.5 * (float(out_min) + float(out_max)))
+    scaled = (float(value) - float(in_min)) / in_span
+    return float(out_min) + scaled * (float(out_max) - float(out_min))
 
 
-def safe_float(value, default=float("inf")):
-    try:
-        value = float(value)
-        if not math.isfinite(value):
-            return default
-        return value
-    except (TypeError, ValueError):
-        return default
+def symmetric_error_to_steer(error_px, max_error_px, max_steer, deadband_px=0.0):
+    """Smooth signed lateral-error → steering mapping with deadband."""
+    max_err = max(float(max_error_px), 1.0)
+    limit = abs(float(max_steer))
+    abs_err = abs(float(error_px))
+    if abs_err <= deadband_px:
+        return 0.0
+    sign = 1.0 if error_px >= 0.0 else -1.0
+    effective_err = min(abs_err - deadband_px, max_err)
+    effective_span = max(max_err - deadband_px, 1e-3)
+    norm = effective_err / effective_span
+    shaped = norm ** 0.85
+    mapped = translate(shaped, 0.0, 1.0, 0.0, limit)
+    return sign * float(np.clip(mapped, 0.0, limit))
 
 
-def get_camera_frame(car):
-    """Return a valid BGR OpenCV frame or None."""
-    frame = car.getImage()
+class PID:
+    """PID controller with anti-windup."""
+
+    def __init__(self, kp, ki, kd, output_limit, integral_limit=40.0):
+        self.kp = float(kp)
+        self.ki = float(ki)
+        self.kd = float(kd)
+        self.output_limit = abs(float(output_limit))
+        self.integral_limit = abs(float(integral_limit))
+        self.integral = 0.0
+        self.prev_error = None
+
+    def reset(self):
+        self.integral = 0.0
+        self.prev_error = None
+
+    def compute(self, error, dt):
+        dt = max(float(dt), 1e-3)
+        self.integral = float(np.clip(
+            self.integral + float(error) * dt,
+            -self.integral_limit,
+            self.integral_limit
+        ))
+        if self.prev_error is None:
+            derivative = 0.0
+        else:
+            derivative = (float(error) - self.prev_error) / dt
+        self.prev_error = float(error)
+        raw = self.kp * float(error) + self.ki * self.integral + self.kd * derivative
+        return float(np.clip(raw, -self.output_limit, self.output_limit))
+
+
+def normalize_to_bgr(frame):
+    """Ensure AVIS camera output is a standard uint8 3-channel BGR image."""
     if frame is None:
         return None
-
-    # Most AVIS API builds return a BGR ndarray. Handle encoded bytes too.
-    if isinstance(frame, (bytes, bytearray, memoryview)):
-        encoded = np.frombuffer(frame, dtype=np.uint8)
-        frame = cv2.imdecode(encoded, cv2.IMREAD_COLOR)
-
-    if not isinstance(frame, np.ndarray):
+    arr = np.asarray(frame)
+    if arr.ndim == 2:
+        bgr = cv2.cvtColor(arr, cv2.COLOR_GRAY2BGR)
+    elif arr.ndim == 3 and arr.shape[2] == 4:
+        bgr = cv2.cvtColor(arr, cv2.COLOR_BGRA2BGR)
+    elif arr.ndim == 3 and arr.shape[2] == 3:
+        bgr = arr
+    else:
         return None
-
-    if frame.ndim == 2:
-        frame = cv2.cvtColor(frame, cv2.COLOR_GRAY2BGR)
-    elif frame.ndim == 3 and frame.shape[2] == 4:
-        frame = cv2.cvtColor(frame, cv2.COLOR_BGRA2BGR)
-
-    if frame.ndim != 3 or frame.shape[2] != 3:
-        return None
-    return frame
+    if bgr.dtype != np.uint8:
+        bgr = np.clip(bgr, 0, 255).astype(np.uint8)
+    return bgr
 
 
-def fit_boundary_x_of_y(lines, width, height):
-    """
-    Fit x = a*y + b for one side of the track.
-    Returns (a, b), or None.
-    """
-    if not lines:
-        return None
-
-    points = []
-    for x1, y1, x2, y2 in lines:
-        points.append((x1, y1))
-        points.append((x2, y2))
-
-    pts = np.asarray(points, dtype=np.float32)
-    if len(pts) < 4:
-        return None
-
-    # cv2.fitLine returns a direction vector and a point on the fitted line.
-    vx, vy, x0, y0 = cv2.fitLine(
-        pts.reshape(-1, 1, 2), cv2.DIST_L2, 0, 0.01, 0.01
-    ).flatten()
-
-    if abs(float(vy)) < 1e-5:
-        return None
-
-    a = float(vx / vy)
-    b = float(x0 - a * y0)
-
-    # Reject nearly horizontal or implausibly steep image lines.
-    if abs(a) > 3.5:
-        return None
-    return a, b
+def build_roi_polygon(h, w):
+    """Build polygon vertices and binary ROI mask covering the road surface."""
+    pts = np.array([
+        [int(round(xr * w)), int(round(yr * h))]
+        for xr, yr in ROI_POLYGON_RATIOS
+    ], dtype=np.int32)
+    pts[:, 0] = np.clip(pts[:, 0], 0, w - 1)
+    pts[:, 1] = np.clip(pts[:, 1], 0, h - 1)
+    roi_mask = np.zeros((h, w), dtype=np.uint8)
+    cv2.fillPoly(roi_mask, [pts], 255)
+    return pts, roi_mask
 
 
-def detect_track_target(frame):
-    """
-    Detect left/right bright track boundaries and estimate the path centre.
-    Returns: target_x, target_y, confidence, debug_frame.
-    """
-    h, w = frame.shape[:2]
-    debug = frame.copy()
+def filter_yellow_mask(bgr_frame, roi_mask):
+    """HSV yellow segmentation + connected-component filtering."""
+    hsv = cv2.cvtColor(bgr_frame, cv2.COLOR_BGR2HSV)
+    raw_yellow = cv2.inRange(hsv, YELLOW_HSV_LOW, YELLOW_HSV_HIGH)
+    masked = cv2.bitwise_and(raw_yellow, roi_mask)
 
-    roi_top = int(h * ROI_TOP_RATIO)
-    roi = frame[roi_top:, :]
+    h, w = masked.shape[:2]
+    open_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+    opened = cv2.morphologyEx(masked, cv2.MORPH_OPEN, open_kernel, iterations=1)
 
-    gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
-    blur = cv2.GaussianBlur(gray, (5, 5), 0)
-    edges = cv2.Canny(blur, CANNY_LOW, CANNY_HIGH)
+    num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(opened, connectivity=8)
+    clean_mask = np.zeros_like(opened)
 
-    # Hough detects the high-contrast edges of the track boundaries.
-    segments = cv2.HoughLinesP(
-        edges,
-        rho=1,
-        theta=np.pi / 180,
-        threshold=HOUGH_THRESHOLD,
-        minLineLength=MIN_LINE_LENGTH,
-        maxLineGap=MAX_LINE_GAP,
-    )
+    for label_id in range(1, num_labels):
+        area = int(stats[label_id, cv2.CC_STAT_AREA])
+        bw = int(stats[label_id, cv2.CC_STAT_WIDTH])
+        bh = int(stats[label_id, cv2.CC_STAT_HEIGHT])
+        if area < MIN_COMPONENT_AREA or area > MAX_COMPONENT_AREA:
+            continue
+        if bw > int(MAX_COMPONENT_WIDTH_RATIO * w):
+            continue
+        if bh > 0 and (bw / float(bh)) > MAX_ASPECT_RATIO_W_OVER_H and area > 80:
+            continue
+        clean_mask[labels == label_id] = 255
 
-    left_segments = []
-    right_segments = []
-
-    if segments is not None:
-    # Support both OpenCV output formats:
-    # (N, 1, 4) and (N, 4)
-        segments = np.asarray(segments).reshape(-1, 4)
-
-        for item in segments:
-            x1, y1, x2, y2 = map(int, item)
-
-            y1 += roi_top
-            y2 += roi_top
-
-            dx = x2 - x1
-            dy = y2 - y1
-
-            if abs(dy) < 5:
-                continue
-
-            x_mid = (x1 + x2) / 2.0
-            slope_xy = dx / float(dy)
-
-            if x_mid < w * 0.50 and slope_xy < 0.25:
-                left_segments.append((x1, y1, x2, y2))
-
-            elif x_mid > w * 0.50 and slope_xy > -0.25:
-                right_segments.append((x1, y1, x2, y2))
-
-    left_fit = fit_boundary_x_of_y(left_segments, w, h)
-    right_fit = fit_boundary_x_of_y(right_segments, w, h)
-
-    y_target = int(h * LOOKAHEAD_Y_RATIO)
-    y_bottom = int(h * BOTTOM_Y_RATIO)
-    nominal_width = w * TRACK_WIDTH_RATIO
-
-    def line_x(fit, y):
-        if fit is None:
-            return None
-        a, b = fit
-        return a * y + b
-
-    left_target = line_x(left_fit, y_target)
-    right_target = line_x(right_fit, y_target)
-    left_bottom = line_x(left_fit, y_bottom)
-    right_bottom = line_x(right_fit, y_bottom)
-
-    confidence = 0.0
-    target_x = None
-
-    if left_target is not None and right_target is not None:
-        measured_width = right_target - left_target
-        if 0.18 * w < measured_width < 0.95 * w:
-            target_x = (left_target + right_target) / 2.0
-            confidence = 1.0
-        else:
-            # If the two fits are inconsistent, trust the clearer boundary.
-            if len(left_segments) >= len(right_segments):
-                target_x = left_target + nominal_width / 2.0
-            else:
-                target_x = right_target - nominal_width / 2.0
-            confidence = 0.45
-    elif left_target is not None:
-        target_x = left_target + nominal_width / 2.0
-        confidence = 0.55
-    elif right_target is not None:
-        target_x = right_target - nominal_width / 2.0
-        confidence = 0.55
-
-    if target_x is not None:
-        target_x = clamp(target_x, 0.05 * w, 0.95 * w)
-
-    # Debug overlay
-    cv2.line(debug, (0, roi_top), (w, roi_top), (255, 180, 0), 1)
-    cv2.line(debug, (0, y_target), (w, y_target), (0, 180, 255), 1)
-    cv2.line(debug, (0, y_bottom), (w, y_bottom), (255, 0, 255), 1)
-
-    for segments_for_side, color in (
-        (left_segments, (255, 0, 0)),
-        (right_segments, (0, 255, 0)),
-    ):
-        for x1, y1, x2, y2 in segments_for_side:
-            cv2.line(debug, (x1, y1), (x2, y2), color, 2)
-
-    if left_fit is not None:
-        cv2.circle(debug, (int(clamp(left_target, 0, w - 1)), y_target),
-                   5, (255, 0, 0), -1)
-    if right_fit is not None:
-        cv2.circle(debug, (int(clamp(right_target, 0, w - 1)), y_target),
-                   5, (0, 255, 0), -1)
-
-    if target_x is not None:
-        cv2.circle(debug, (int(target_x), y_target), 8, (0, 255, 255), -1)
-        cv2.line(debug, (w // 2, h - 1), (int(target_x), y_target),
-                 (0, 255, 255), 2)
-
-    return target_x, y_target, confidence, debug
+    close_kernel = np.ones((3, 3), np.uint8)
+    clean_mask = cv2.morphologyEx(clean_mask, cv2.MORPH_CLOSE, close_kernel, iterations=1)
+    return clean_mask
 
 
-def pure_pursuit_steering(target_x, target_y, frame_shape):
-    """
-    Image-plane Pure-Pursuit approximation.
-
-    The image centre at the bottom is the vehicle's forward axis. The target
-    point defines a lookahead vector; its angle is mapped to steering input.
-    This is a practical camera controller, not a metric bicycle-model MPC.
-    """
-    h, w = frame_shape[:2]
-    dx = float(target_x - (w / 2.0))
-    dy = float(max(1, h - target_y))
-
-    heading_error = math.atan2(dx, dy)
-    steering = math.degrees(heading_error) * STEERING_GAIN
-    return int(round(clamp(steering, -MAX_STEERING, MAX_STEERING)))
-
-
-def read_front_distance(sensors):
-    """AVIS getSensors() is documented as [left, middle, right] in cm."""
-    if sensors is None:
-        return float("inf")
-    try:
-        values = list(sensors)
-        if len(values) < 2:
-            return float("inf")
-        # The middle sensor is the forward-facing sensor.
-        return safe_float(values[1])
-    except (TypeError, ValueError):
-        return float("inf")
+def extract_row_runs(binary_row, min_w, max_w):
+    """Return list of (start_x, end_x, width_px, center_x) for valid horizontal runs."""
+    xs = np.flatnonzero(binary_row)
+    if xs.size == 0:
+        return []
+    splits = np.where(np.diff(xs) > 1)[0] + 1
+    groups = np.split(xs, splits)
+    runs = []
+    for g in groups:
+        width = int(len(g))
+        if min_w <= width <= max_w:
+            x0, x1 = int(g[0]), int(g[-1])
+            runs.append((x0, x1, width, 0.5 * (x0 + x1)))
+    return runs
 
 
-def choose_throttle(steering, front_distance, confidence, lost_frames):
-    """Conservative throttle supervisor for the first track trials."""
-    curve = abs(steering) / float(MAX_STEERING)
-    throttle = BASE_THROTTLE - CURVE_SLOWDOWN * curve
-    throttle = clamp(throttle, MIN_THROTTLE, MAX_THROTTLE)
+def detect_lane_geometry(bgr_frame, prev_line_x=None):
+    """Multi-row yellow-line detection → lane center, curvature, target."""
+    h, w = bgr_frame.shape[:2]
+    roi_pts, roi_mask = build_roi_polygon(h, w)
+    clean_mask = filter_yellow_mask(bgr_frame, roi_mask)
 
-    if confidence < 0.6:
-        throttle = min(throttle, 18)
+    detected_points = []
+    ref_x = prev_line_x if prev_line_x is not None else (0.38 * w)
 
-    if lost_frames > 0:
-        throttle = min(throttle, max(MIN_THROTTLE, 20 - lost_frames))
+    for ratio in SCAN_RATIOS:
+        y = int(np.clip(round(h * ratio), 0, h - 1))
+        y0 = max(0, y - SCAN_BAND_HALF_H)
+        y1 = min(h, y + SCAN_BAND_HALF_H + 1)
+        band = clean_mask[y0:y1, :]
+        row_profile = (np.count_nonzero(band, axis=0) >= 1).astype(np.uint8)
 
-    if front_distance < SENSOR_CAUTION_CM:
-        # Progressively reduce throttle as the forward obstacle gets closer.
-        factor = clamp(
-            (front_distance - SENSOR_BRAKE_CM)
-            / max(1.0, SENSOR_CAUTION_CM - SENSOR_BRAKE_CM),
-            0.0, 1.0
+        runs = extract_row_runs(row_profile, MIN_RUN_WIDTH_PX, MAX_RUN_WIDTH_PX)
+        if not runs:
+            continue
+
+        best = min(
+            runs,
+            key=lambda r: abs(r[3] - ref_x) + 0.20 * max(0.0, r[2] - 14.0)
         )
-        throttle = min(throttle, MIN_THROTTLE + factor * 8)
+        if prev_line_x is not None and abs(best[3] - prev_line_x) > MAX_FRAME_JUMP_PX:
+            continue
 
-    if front_distance <= SENSOR_BRAKE_CM:
-        throttle = 0
+        cx_pt = float(best[3])
+        detected_points.append((cx_pt, float(y)))
+        ref_x = cx_pt
 
-    if front_distance <= SENSOR_STOP_CM:
-        throttle = 0
+    if len(detected_points) < 2:
+        return {
+            "valid": False, "line_near_x": None, "line_far_x": None,
+            "lane_center_x": None, "target_x": None, "lateral_error_px": None,
+            "curvature_px": 0.0, "heading_angle_deg": 0.0,
+            "points": detected_points, "mask": clean_mask, "roi_pts": roi_pts,
+        }
 
-    return int(round(clamp(throttle, 0, MAX_THROTTLE)))
+    far_pts = detected_points[:max(1, len(detected_points) // 2)]
+    near_pts = detected_points[max(1, len(detected_points) // 2):]
+
+    line_far_x = float(np.mean([p[0] for p in far_pts]))
+    line_far_y = float(np.mean([p[1] for p in far_pts]))
+    line_near_x = float(np.mean([p[0] for p in near_pts]))
+    line_near_y = float(np.mean([p[1] for p in near_pts]))
+
+    curvature_px = float(line_far_x - line_near_x)
+    dy = max(1.0, abs(line_near_y - line_far_y))
+    heading_angle_deg = float(np.degrees(np.arctan2(line_far_x - line_near_x, dy)))
+
+    scale_w = float(w) / 320.0
+    lane_shift = YELLOW_TO_LANE_CENTER_OFFSET_PX * scale_w
+    lane_center_x = float(np.clip(line_near_x + lane_shift, 0.0, float(w - 1)))
+
+    target_x = float(np.clip(
+        lane_center_x + LOOKAHEAD_CURVATURE_GAIN * curvature_px,
+        0.0, float(w - 1)
+    ))
+
+    image_center_x = 0.5 * float(w)
+    lateral_error_px = float(target_x - image_center_x)
+
+    return {
+        "valid": True,
+        "line_near_x": line_near_x, "line_far_x": line_far_x,
+        "lane_center_x": lane_center_x, "target_x": target_x,
+        "lateral_error_px": lateral_error_px,
+        "curvature_px": curvature_px, "heading_angle_deg": heading_angle_deg,
+        "points": detected_points, "mask": clean_mask, "roi_pts": roi_pts,
+    }
+
+
+def classify_road_state(is_valid, abs_curvature_px, abs_angle_deg):
+    """Classify road state into STRAIGHT, CURVE, TIGHT_CURVE, or LOST."""
+    if not is_valid:
+        return "LOST"
+    if abs_curvature_px >= TIGHT_CURVE_THRESHOLD_PX or abs_angle_deg >= 18.0:
+        return "TIGHT_CURVE"
+    if abs_curvature_px >= CURVE_THRESHOLD_PX or abs_angle_deg >= 8.0:
+        return "CURVE"
+    return "STRAIGHT"
+
+
+def compute_curvature_throttle_and_speed(state, abs_curvature_px, abs_steer_norm):
+    """
+    SMOOTH continuous speed/throttle mapping based on curvature.
+
+    Design goals:
+    - No discrete jumps at threshold boundaries (prevents PID oscillation).
+    - Small curvature deadband keeps full straight speed on noisy straights.
+    - Steering safety factor only in CURVE zone (matches original stable behavior).
+    - Curvature increases → speed and throttle decrease smoothly.
+    """
+    if state == "LOST":
+        return float(THROTTLE_LOST_CRAWL), float(TARGET_SPEED_LOST_KMH)
+
+    # Deadband: tiny curvature = noise, keep full straight speed.
+    if abs_curvature_px <= CURVATURE_DEADBAND_PX:
+        return float(THROTTLE_STRAIGHT_MAX), float(TARGET_SPEED_STRAIGHT_KMH)
+
+    # Transition zone: deadband → CURVE_THRESHOLD (straight → curve).
+    if abs_curvature_px < CURVE_THRESHOLD_PX:
+        span = max(CURVE_THRESHOLD_PX - CURVATURE_DEADBAND_PX, 1.0)
+        frac = float(np.clip((abs_curvature_px - CURVATURE_DEADBAND_PX) / span, 0.0, 1.0))
+        base_spd = translate(frac, 0.0, 1.0, TARGET_SPEED_STRAIGHT_KMH, TARGET_SPEED_CURVE_KMH)
+        base_thr = translate(frac, 0.0, 1.0, THROTTLE_STRAIGHT_MAX, THROTTLE_CURVE)
+        return float(np.clip(base_thr, 0.0, 100.0)), float(base_spd)
+
+    # Curve zone: CURVE_THRESHOLD → TIGHT_CURVE_THRESHOLD (curve → tight).
+    if abs_curvature_px < TIGHT_CURVE_THRESHOLD_PX:
+        span = max(TIGHT_CURVE_THRESHOLD_PX - CURVE_THRESHOLD_PX, 1.0)
+        curv_frac = float(np.clip((abs_curvature_px - CURVE_THRESHOLD_PX) / span, 0.0, 1.0))
+        # Steering safety: hard steering in curve → slow down more.
+        frac = max(curv_frac, 0.5 * abs_steer_norm)
+        base_spd = translate(frac, 0.0, 1.0, TARGET_SPEED_CURVE_KMH, TARGET_SPEED_TIGHT_KMH)
+        base_thr = translate(frac, 0.0, 1.0, THROTTLE_CURVE, THROTTLE_TIGHT_CURVE)
+        return float(np.clip(base_thr, 0.0, 100.0)), float(base_spd)
+
+    # Tight curve: hold tight-curve speed.
+    return float(THROTTLE_TIGHT_CURVE), float(TARGET_SPEED_TIGHT_KMH)
 
 
 def main():
     car = avisengine.Car()
-    previous_steering = 0
+    if not car.connect(SERVER, PORT):
+        print("ERROR: could not connect to AVIS Engine on %s:%d" % (SERVER, PORT))
+        return
+
+    print("Connected to AVIS Engine on %s:%d" % (SERVER, PORT))
+    print("SAFE-BUT-FAST PRESET ACTIVE | straight=%.0f curve=%.0f tight=%.0f km/h"
+          % (TARGET_SPEED_STRAIGHT_KMH, TARGET_SPEED_CURVE_KMH, TARGET_SPEED_TIGHT_KMH))
+
+    lane_pid = PID(kp=0.35, ki=0.03, kd=0.15, output_limit=MAX_STEER, integral_limit=50.0)
+    # Speed PID: responsive kp, moderate ki/kd, generous output headroom.
+    speed_pid = PID(kp=1.8, ki=0.15, kd=0.10, output_limit=22.0, integral_limit=35.0)
+
+    prev_line_x = None
     lost_frames = 0
+    lost_pause_counter = 0
+    lost_cycle_counter = 0
+    last_steer = 0.0
+    last_throttle = 0.0
+    prev_time = time.time()
     frame_count = 0
 
-    print(f"Connecting to AVIS Engine at {SIMULATOR_IP}:{SIMULATOR_PORT} ...")
-    car.connect(SIMULATOR_IP, SIMULATOR_PORT)
-    time.sleep(2)
-
     try:
-        car.setSensorAngle(SENSOR_ANGLE_DEG)
-        print("Connected. Start/ resume the race in the simulator.")
-        print("Press q in the camera window to stop.")
-
         while True:
-            # Request a fresh simulator packet before reading camera/sensors.
+            now = time.time()
+            dt = now - prev_time
+            prev_time = now
+            if dt <= 0 or dt > 0.5:
+                dt = LOOP_SLEEP
+
             car.getData()
+            frame = car.getImage()
+            current_speed = float(car.getSpeed())
 
-            frame = get_camera_frame(car)
-            sensors = car.getSensors()
-            front_distance = read_front_distance(sensors)
-
-            if frame is None:
-                car.setSpeed(0)
-                car.setSteering(0)
-                print("No valid camera frame received; holding vehicle.")
-                time.sleep(0.05)
+            bgr = normalize_to_bgr(frame)
+            if bgr is None:
+                print("WARN: invalid frame")
+                time.sleep(LOOP_SLEEP)
                 continue
 
-            target_x, target_y, confidence, debug = detect_track_target(frame)
+            if frame_count == 0:
+                print("image shape:", bgr.shape)
 
-            if target_x is None:
-                lost_frames += 1
-                # Do not invent a new path when perception is lost.
-                steering = previous_steering
-                throttle = 0 if lost_frames >= LOST_LINE_LIMIT else MIN_THROTTLE
-            else:
+            if bgr.shape[1] != IMAGE_WIDTH:
+                scale = IMAGE_WIDTH / float(bgr.shape[1])
+                new_h = int(round(bgr.shape[0] * scale))
+                bgr = cv2.resize(bgr, (IMAGE_WIDTH, new_h))
+
+            geom = detect_lane_geometry(bgr, prev_line_x)
+            state = classify_road_state(
+                geom["valid"],
+                abs(geom["curvature_px"]),
+                abs(geom["heading_angle_deg"]),
+            )
+
+            abs_steer_norm = abs(last_steer) / max(MAX_STEER, 1.0)
+            base_throttle, target_speed = compute_curvature_throttle_and_speed(
+                state, abs(geom["curvature_px"]), abs_steer_norm
+            )
+
+            if geom["valid"]:
                 lost_frames = 0
-                raw_steering = pure_pursuit_steering(
-                    target_x, target_y, frame.shape
+                prev_line_x = geom["line_near_x"]
+                error_px = geom["lateral_error_px"] - 30.0  # TARGET_OFFSET
+                steer_cmd = symmetric_error_to_steer(
+                    error_px,
+                    MAX_ERROR_PX_FOR_TRANSLATE,
+                    MAX_STEER,
+                    CENTER_DEADBAND_PX,
                 )
-                steering = int(round(
-                    STEERING_SMOOTHING * previous_steering
-                    + (1.0 - STEERING_SMOOTHING) * raw_steering
-                ))
-                throttle = choose_throttle(
-                    steering, front_distance, confidence, lost_frames
-                )
+                steer_cmd += lane_pid.compute(error_px, dt)
+                steer_cmd = float(np.clip(steer_cmd, -MAX_STEER, MAX_STEER)) * STEER_SIGN
+            else:
+                lost_frames += 1
+                if lost_frames <= LOST_HOLD_MAX_FRAMES:
+                    steer_cmd = last_steer
+                else:
+                    lost_pause_counter += 1
+                    if lost_pause_counter < LOST_PAUSE_FRAMES:
+                        steer_cmd = 0.0
+                    else:
+                        lost_cycle_counter += 1
+                        phase = (lost_cycle_counter % LOST_RECOVERY_CYCLE_FRAMES)
+                        if phase < LOST_RECOVERY_CYCLE_FRAMES // 2:
+                            steer_cmd = -LOST_SEARCH_MAX_STEER
+                        else:
+                            steer_cmd = LOST_SEARCH_MAX_STEER
+                        if lost_cycle_counter >= LOST_RECOVERY_CYCLE_FRAMES:
+                            lost_cycle_counter = 0
+                            lost_pause_counter = 0
+                    if lost_frames % LOST_RESET_PREV_X_FRAMES == 0:
+                        prev_line_x = None
+                steer_cmd = float(np.clip(steer_cmd, -MAX_STEER, MAX_STEER)) * STEER_SIGN
 
-            # Final safety override.
-            if lost_frames >= LOST_LINE_LIMIT:
-                throttle = 0
+            # Longitudinal: PID speed trim + throttle scheduling
+            speed_error = target_speed - current_speed
+            speed_trim = speed_pid.compute(speed_error, dt)
+            throttle_cmd = float(np.clip(base_throttle + speed_trim, 0.0, 100.0))
 
-            car.setSteering(int(clamp(steering, -100, 100)))
-            car.setSpeed(int(clamp(throttle, -100, 100)))
+            # Rate-limit steering and throttle
+            max_steer_delta = MAX_STEER_DELTA_PER_SEC * dt
+            steer_cmd = last_steer + float(np.clip(steer_cmd - last_steer, -max_steer_delta, max_steer_delta))
+            max_thr_up = THROTTLE_RAMP_UP_PER_SEC * dt
+            max_thr_down = THROTTLE_RAMP_DOWN_PER_SEC * dt
+            thr_delta = throttle_cmd - last_throttle
+            if thr_delta > 0:
+                throttle_cmd = last_throttle + min(thr_delta, max_thr_up)
+            else:
+                throttle_cmd = last_throttle + max(thr_delta, -max_thr_down)
+            throttle_cmd = float(np.clip(throttle_cmd, 0.0, 100.0))
 
-            previous_steering = steering
+            car.setSteering(int(round(steer_cmd)))
+            car.setSpeed(int(round(throttle_cmd)))
+
+            last_steer = steer_cmd
+            last_throttle = throttle_cmd
+
+            if DEBUG and frame_count % PRINT_EVERY_N_FRAMES == 0:
+                err_str = "None" if geom["lateral_error_px"] is None else f"{geom['lateral_error_px']:.1f}"
+                print(f"state:{state} valid:{geom['valid']} "
+                      f"curv:{geom['curvature_px']:.1f} err:{err_str} "
+                      f"tgt_spd:{target_speed:.1f} "
+                      f"steer:{steer_cmd:.1f} thr:{throttle_cmd:.1f} spd:{current_speed:.1f}")
+                vis = bgr.copy()
+                cv2.polylines(vis, [geom["roi_pts"]], True, (0, 255, 0), 1)
+                for (px, py) in geom["points"]:
+                    cv2.circle(vis, (int(px), int(py)), 3, (0, 0, 255), -1)
+                if geom["target_x"] is not None:
+                    cv2.line(vis, (int(geom["target_x"]), 0), (int(geom["target_x"]), vis.shape[0]), (255, 0, 255), 1)
+                cv2.imshow("EVE debug", vis)
+                cv2.waitKey(1)
+
             frame_count += 1
-
-            if SHOW_DEBUG:
-                status = (
-                    f"steer={steering:4d} throttle={throttle:2d} "
-                    f"front={front_distance:5.1f}cm "
-                    f"confidence={confidence:.2f} lost={lost_frames}"
-                )
-                cv2.putText(
-                    debug, status, (10, 25),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 255, 255), 2
-                )
-                cv2.imshow("FIRA Racetrack Controller", debug)
-
-                key = cv2.waitKey(1) & 0xFF
-                if key == ord("q"):
-                    break
-
-            if lost_frames >= LOST_LINE_LIMIT:
-                print("Track not detected for too long. Vehicle stopped.")
-                break
-
-            time.sleep(LOOP_DELAY)
+            time.sleep(LOOP_SLEEP)
 
     except KeyboardInterrupt:
-        print("\nInterrupted by user.")
+        print("Interrupted by user")
     finally:
-        try:
-            car.setSpeed(0)
-            car.setSteering(0)
-        except Exception:
-            pass
+        car.stop()
         cv2.destroyAllWindows()
-        print("Vehicle stopped; controller closed.")
+        print("Stopped")
 
 
 if __name__ == "__main__":
