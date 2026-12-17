@@ -34,11 +34,11 @@ THROTTLE_RAMP_DOWN_PER_SEC = 190.0    # faster braking before curves
 # Reference speeds (km/h). Aggressive but curve-aware.
 TARGET_SPEED_STRAIGHT_KMH = 75.0
 TARGET_SPEED_CURVE_KMH = 60.0
-TARGET_SPEED_TIGHT_KMH = 45.0
+TARGET_SPEED_TIGHT_KMH = 40.0
 TARGET_SPEED_LOST_KMH = 25.0
 
 # Steering limits, symmetry, and rate limiting.
-MAX_STEER = 55.0
+MAX_STEER = 50.0
 STEER_SIGN = 1.0
 MAX_ERROR_PX_FOR_TRANSLATE = 95.0
 CENTER_DEADBAND_PX = 10.0
