@@ -1,3 +1,4 @@
+"""EVE - Saafety First"""
 
 import math
 import sys
@@ -12,9 +13,6 @@ except ImportError:
     sys.exit(1)
 
 
-# ===========================================================================
-# Tunable Configuration Parameters - SAFE-BUT-FAST PRESET
-# ===========================================================================
 SERVER = "127.0.0.1"
 PORT = 25001
 
@@ -31,7 +29,7 @@ THROTTLE_LOST_CRAWL = 30.0
 THROTTLE_RAMP_UP_PER_SEC = 180.0
 THROTTLE_RAMP_DOWN_PER_SEC = 190.0    # faster braking before curves
 
-# Reference speeds (km/h). Aggressive but curve-aware.
+# Reference speeds (km/h).
 TARGET_SPEED_STRAIGHT_KMH = 75.0
 TARGET_SPEED_CURVE_KMH = 60.0
 TARGET_SPEED_TIGHT_KMH = 40.0
@@ -57,7 +55,7 @@ ROI_POLYGON_RATIOS = (
 )
 
 
-SCAN_RATIOS = (0.55, 0.58, 0.64, 0.70, 0.76, 0.82, 0.88, 0.92)
+SCAN_RATIOS = (0.56, 0.58, 0.62, 0.68, 0.74, 0.82, 0.88, 0.92)
 SCAN_BAND_HALF_H = 2
 MIN_RUN_WIDTH_PX = 4
 MAX_RUN_WIDTH_PX = 75
@@ -70,10 +68,9 @@ MAX_ASPECT_RATIO_W_OVER_H = 8.5
 
 # Lane geometry estimation.
 YELLOW_TO_LANE_CENTER_OFFSET_PX = 44.0
-LOOKAHEAD_CURVATURE_GAIN = 0.70     # increased lookahead for curve anticipation
+LOOKAHEAD_CURVATURE_GAIN = 0.70     
 
 # Curvature thresholds (|far_x - near_x| in pixels at IMAGE_WIDTH=320).
-# CURVATURE_DEADBAND: small noise doesn't slow the car.
 CURVATURE_DEADBAND_PX = 3.0
 CURVE_THRESHOLD_PX = 12.0
 TIGHT_CURVE_THRESHOLD_PX = 24.0
@@ -84,11 +81,12 @@ LOST_RESET_PREV_X_FRAMES = 5
 LOST_PAUSE_FRAMES = 14
 LOST_RECOVERY_CYCLE_FRAMES = 70
 LOST_SEARCH_MAX_STEER = 14.0
-MAX_FRAME_JUMP_PX = 110.0           # increased to tolerate high-speed displacement
+MAX_FRAME_JUMP_PX = 110.0           
 
 
 def translate(value, in_min, in_max, out_min, out_max):
     """Linearly map a value from [in_min, in_max] to [out_min, out_max] safely."""
+    
     in_span = float(in_max) - float(in_min)
     if abs(in_span) < 1e-9:
         return float(0.5 * (float(out_min) + float(out_max)))
@@ -98,6 +96,7 @@ def translate(value, in_min, in_max, out_min, out_max):
 
 def symmetric_error_to_steer(error_px, max_error_px, max_steer, deadband_px=0.0):
     """Smooth signed lateral-error → steering mapping with deadband."""
+    
     max_err = max(float(max_error_px), 1.0)
     limit = abs(float(max_steer))
     abs_err = abs(float(error_px))
@@ -146,6 +145,7 @@ class PID:
 
 def normalize_to_bgr(frame):
     """Ensure AVIS camera output is a standard uint8 3-channel BGR image."""
+    
     if frame is None:
         return None
     arr = np.asarray(frame)
@@ -164,6 +164,7 @@ def normalize_to_bgr(frame):
 
 def build_roi_polygon(h, w):
     """Build polygon vertices and binary ROI mask covering the road surface."""
+    
     pts = np.array([
         [int(round(xr * w)), int(round(yr * h))]
         for xr, yr in ROI_POLYGON_RATIOS
@@ -177,6 +178,7 @@ def build_roi_polygon(h, w):
 
 def filter_yellow_mask(bgr_frame, roi_mask):
     """HSV yellow segmentation + connected-component filtering."""
+    
     hsv = cv2.cvtColor(bgr_frame, cv2.COLOR_BGR2HSV)
     raw_yellow = cv2.inRange(hsv, YELLOW_HSV_LOW, YELLOW_HSV_HIGH)
     masked = cv2.bitwise_and(raw_yellow, roi_mask)
@@ -207,6 +209,7 @@ def filter_yellow_mask(bgr_frame, roi_mask):
 
 def extract_row_runs(binary_row, min_w, max_w):
     """Return list of (start_x, end_x, width_px, center_x) for valid horizontal runs."""
+    
     xs = np.flatnonzero(binary_row)
     if xs.size == 0:
         return []
@@ -223,6 +226,7 @@ def extract_row_runs(binary_row, min_w, max_w):
 
 def detect_lane_geometry(bgr_frame, prev_line_x=None):
     """Multi-row yellow-line detection → lane center, curvature, target."""
+    
     h, w = bgr_frame.shape[:2]
     roi_pts, roi_mask = build_roi_polygon(h, w)
     clean_mask = filter_yellow_mask(bgr_frame, roi_mask)
@@ -296,6 +300,7 @@ def detect_lane_geometry(bgr_frame, prev_line_x=None):
 
 def classify_road_state(is_valid, abs_curvature_px, abs_angle_deg):
     """Classify road state into STRAIGHT, CURVE, TIGHT_CURVE, or LOST."""
+    
     if not is_valid:
         return "LOST"
     if abs_curvature_px >= TIGHT_CURVE_THRESHOLD_PX or abs_angle_deg >= 18.0:
@@ -315,6 +320,7 @@ def compute_curvature_throttle_and_speed(state, abs_curvature_px, abs_steer_norm
     - Steering safety factor only in CURVE zone (matches original stable behavior).
     - Curvature increases → speed and throttle decrease smoothly.
     """
+    
     if state == "LOST":
         return float(THROTTLE_LOST_CRAWL), float(TARGET_SPEED_LOST_KMH)
 
