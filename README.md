@@ -1,7 +1,7 @@
 # fira-vahdani-cup-2026
 
 
-# Main.py — Autonomous Racing Controller
+# Single py file — Autonomous Racing Controller
 
 ## معرفی
 
