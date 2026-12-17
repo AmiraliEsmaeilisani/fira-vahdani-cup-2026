@@ -1,17 +1,3 @@
-"""EVE - FIRA Cup Race / AVIS Engine - SAFE-BUT-FAST PRESET
-Obstacle-free race controller with multi-row yellow-line & lane-geometry
-perception, connected-component filtering, translate()-based steering mapping,
-smooth curvature-aware speed/throttle scheduling, non-deadlocking LOST recovery,
-and comprehensive OpenCV debug view.
-
-AVIS Engine API notes:
-- car.getData() updates simulator state.
-- car.getImage() returns an OpenCV-compatible image (typically BGR).
-- car.getSpeed() returns measured speed in km/h.
-- car.setSpeed() accepts throttle in [-100, 100] (NOT target km/h).
-- car.setSteering() accepts steering command in [-100, 100].
-- Checkpoints/laps are tracked by the simulator as the car stays on course.
-"""
 
 import math
 import sys
@@ -39,23 +25,23 @@ PRINT_EVERY_N_FRAMES = 15
 
 # Throttle commands sent to car.setSpeed() in [-100, 100].
 THROTTLE_STRAIGHT_MAX = 100.0
-THROTTLE_CURVE = 72.0
+THROTTLE_CURVE = 75.0
 THROTTLE_TIGHT_CURVE = 50.0
 THROTTLE_LOST_CRAWL = 30.0
-THROTTLE_RAMP_UP_PER_SEC = 140.0
-THROTTLE_RAMP_DOWN_PER_SEC = 220.0    # faster braking before curves
+THROTTLE_RAMP_UP_PER_SEC = 180.0
+THROTTLE_RAMP_DOWN_PER_SEC = 190.0    # faster braking before curves
 
 # Reference speeds (km/h). Aggressive but curve-aware.
-TARGET_SPEED_STRAIGHT_KMH = 60.0
-TARGET_SPEED_CURVE_KMH = 36.0
-TARGET_SPEED_TIGHT_KMH = 25.0
-TARGET_SPEED_LOST_KMH = 10
+TARGET_SPEED_STRAIGHT_KMH = 75.0
+TARGET_SPEED_CURVE_KMH = 60.0
+TARGET_SPEED_TIGHT_KMH = 45.0
+TARGET_SPEED_LOST_KMH = 25.0
 
 # Steering limits, symmetry, and rate limiting.
-MAX_STEER = 50.0
+MAX_STEER = 55.0
 STEER_SIGN = 1.0
 MAX_ERROR_PX_FOR_TRANSLATE = 95.0
-CENTER_DEADBAND_PX = 5.0
+CENTER_DEADBAND_PX = 10.0
 MAX_STEER_DELTA_PER_SEC = 150.0
 
 # Yellow HSV thresholds (unchanged from proven baseline).
@@ -64,17 +50,16 @@ YELLOW_HSV_HIGH = np.array([38, 255, 255], dtype=np.uint8)
 
 # Polygon ROI ratios (x_ratio, y_ratio) focused on visible road surface.
 ROI_POLYGON_RATIOS = (
-    (0.20, 0.75),
+    (0.05, 0.83),
     (0.20, 0.55),
     (0.80, 0.55),
-    (0.80, 0.75),
+    (0.95, 0.83),
 )
 
-# Multi-row horizontal scan heights (from far lookahead to near road).
-# Added 0.46 for earlier curve detection at high speed.
-SCAN_RATIOS = (0.46, 0.52, 0.58, 0.64, 0.70, 0.76, 0.82, 0.88, 0.92)
+
+SCAN_RATIOS = (0.55, 0.58, 0.64, 0.70, 0.76, 0.82, 0.88, 0.92)
 SCAN_BAND_HALF_H = 2
-MIN_RUN_WIDTH_PX = 3
+MIN_RUN_WIDTH_PX = 4
 MAX_RUN_WIDTH_PX = 75
 
 # Connected component geometry filters.
@@ -85,12 +70,12 @@ MAX_ASPECT_RATIO_W_OVER_H = 8.5
 
 # Lane geometry estimation.
 YELLOW_TO_LANE_CENTER_OFFSET_PX = 44.0
-LOOKAHEAD_CURVATURE_GAIN = 0.65     # increased lookahead for curve anticipation
+LOOKAHEAD_CURVATURE_GAIN = 0.70     # increased lookahead for curve anticipation
 
 # Curvature thresholds (|far_x - near_x| in pixels at IMAGE_WIDTH=320).
 # CURVATURE_DEADBAND: small noise doesn't slow the car.
 CURVATURE_DEADBAND_PX = 3.0
-CURVE_THRESHOLD_PX = 10.0
+CURVE_THRESHOLD_PX = 12.0
 TIGHT_CURVE_THRESHOLD_PX = 24.0
 
 # Short-term memory, prev_line_x reset, and non-deadlocking LOST recovery.
@@ -371,7 +356,7 @@ def main():
 
     lane_pid = PID(kp=0.35, ki=0.03, kd=0.15, output_limit=MAX_STEER, integral_limit=50.0)
     # Speed PID: responsive kp, moderate ki/kd, generous output headroom.
-    speed_pid = PID(kp=1.8, ki=0.15, kd=0.10, output_limit=22.0, integral_limit=35.0)
+    speed_pid = PID(kp=1.85, ki=0.15, kd=0.10, output_limit=22.0, integral_limit=35.0)
 
     prev_line_x = None
     lost_frames = 0
